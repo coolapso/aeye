@@ -108,6 +108,11 @@ The application loads the trained model and generates **Prometheus metrics** for
 
 Metrics are available at [`http://localhost:8000`](http://localhost:8000).
 
+When a stream (`rtsp://`, `https://`...) drops or can't be opened, aeye keeps running and
+reopens it, waiting 5 seconds at first and doubling the wait on each failure up to a minute.
+`aeye_stream_up` is 0 meanwhile, and no confidence values are exported. A video file is
+analysed once, and aeye exits when it ends.
+
 ### Running Locally
 
 Activate the virtual environment and run:
@@ -151,8 +156,8 @@ ENV VIDEO_SOURCE="..."
 
 | Metric name               | Type  | Description                                                           |
 |---------------------------|-------|-----------------------------------------------------------------------|
-| aeye_detected_class_index | Gauge | The index of the detected class.                                      |
-| aeye_confidence           | Gauge | The confidence of the detection                                       |
+| aeye_detection_confidence | Gauge | The model's confidence for each class, labelled `class_name`          |
+| aeye_stream_up            | Gauge | 1 while frames are being read, 0 while (re)connecting to the stream   |
 
 # 🤝 Contributions
 

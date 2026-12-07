@@ -13,6 +13,13 @@ os.environ['OPENCV_FFMPEG_CAPTURE_OPTIONS'] = 'rtsp_transport;udp'
 c = Gauge(
     "aeye_detection_confidence", "The prediction confidence for a detected class", ["class_name"]
 )
+stream_up = Gauge("aeye_stream_up", "1 while frames are being read, 0 while (re)connecting")
+
+# A lost stream is reopened after a delay that doubles on every failed attempt,
+# up to the maximum. After a stream ran longer than the maximum, the delay starts
+# again from the minimum.
+RECONNECT_MIN_DELAY = 5
+RECONNECT_MAX_DELAY = 60
 
 
 class Settings:
@@ -27,7 +34,6 @@ class Settings:
         self,
         video_source: str = "",
         model: tf.keras.Model = None,  # type: ignore
-        tf_verbose_level: int = 0,
         ui: bool = False,
         mode: str = "default",
         confidence_threshold: float = 0.75,
@@ -40,7 +46,6 @@ class Settings:
 
         self.video_source = video_source
         self.model = model
-        self.tf_verbose_level = tf_verbose_level
         self.ui = ui
         self.mode = mode
         self.confidence_threshold = confidence_threshold
@@ -72,7 +77,8 @@ def set_ui() -> bool:
     return False
 
 
-def detect(cap: cv2.VideoCapture, settings: Settings):
+def detect(cap: cv2.VideoCapture, settings: Settings) -> bool:
+    """Run the model on the capture until it ends. Returns True if the user quit."""
     model = settings.model
     last_processed = time.time()
     fps = int(cap.get(cv2.CAP_PROP_FPS))
@@ -88,22 +94,29 @@ def detect(cap: cv2.VideoCapture, settings: Settings):
         # intensive than cap.read().
         if rtsp and not settings.read_all_frames:
             if not time.time() - last_processed > 1:
-                cap.grab()
+                if not cap.grab():
+                    print("End of stream or failed to grab frame.")
+                    return False
                 continue
 
         if not rtsp and not settings.read_all_frames:
             if frame_count % fps != 0:
-                cap.grab()
+                if not cap.grab():
+                    print("End of stream or failed to grab frame.")
+                    return False
                 frame_count += 1
                 continue
 
         ready, frame = cap.read()
         if not ready:
             print("End of stream or failed to read frame.")
-            break
+            return False
 
         processed_frame = preprocess_frame(frame)
-        batch_predictions = model.predict(processed_frame, verbose=settings.tf_verbose_level)
+        # model.predict() sets up a new prediction loop on every call: called once per
+        # frame, memory grew ~1 KiB a call (~60 MiB a day). predict_on_batch() stays
+        # flat and is 4x faster for a single frame.
+        batch_predictions = model.predict_on_batch(processed_frame)
         predictions = np.array(batch_predictions[0])
 
         for i, confidence in enumerate(predictions):
@@ -115,6 +128,8 @@ def detect(cap: cv2.VideoCapture, settings: Settings):
 
         predicted_class_name = settings.class_labels[predicted_class_index]
         label = f"{predicted_class_name} ({confidence:.2f})"
+        if settings.mode == "testing":
+            print(label)
 
         if confidence >= settings.confidence_threshold:
             color = (0, 255, 0)  # Green
@@ -128,12 +143,12 @@ def detect(cap: cv2.VideoCapture, settings: Settings):
             cv2.imshow("aeye", frame)
 
             if cv2.waitKey(1) & 0xFF == ord("q"):
-                cap.release()
-                cv2.destroyAllWindows()
-                break
+                return True
 
         last_processed = time.time()
         frame_count += 1
+
+    return False
 
 
 def init_settings() -> Settings:
@@ -149,7 +164,6 @@ def init_settings() -> Settings:
 
     print(f"running in {settings.mode} mode")
     if mode in "testing":
-        settings.tf_verbose_level = 1
         settings.ui = set_ui()
 
     settings.video_source = video_source
@@ -190,20 +204,57 @@ def init_settings() -> Settings:
     return settings
 
 
-def main():
-    print("✅ Model loaded successfully!")
-    cap = cv2.VideoCapture(settings.video_source, cv2.CAP_FFMPEG)
-
+def open_capture(source: str) -> cv2.VideoCapture | None:
+    cap = cv2.VideoCapture(source, cv2.CAP_FFMPEG)
     if not cap.isOpened():
-        print("Could not open stream")
-        exit(1)
+        cap.release()
+        return None
 
     cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
     cap.set(cv2.CAP_PROP_FPS, 1)
+    return cap
 
-    detect(cap, settings)
-    cap.release()
-    cv2.destroyAllWindows()
+
+def main():
+    print("✅ Model loaded successfully!")
+    # Streams (rtsp://, https://...) are reopened when they drop; a video file
+    # ends the program when it ends.
+    is_stream = "://" in settings.video_source
+    delay = RECONNECT_MIN_DELAY
+    stream_up.set(0)
+
+    while True:
+        cap = open_capture(settings.video_source)
+        if cap is None:
+            if not is_stream:
+                print("Could not open video source")
+                exit(1)
+            print(f"Could not open stream, retrying in {delay}s")
+            time.sleep(delay)
+            delay = min(delay * 2, RECONNECT_MAX_DELAY)
+            continue
+
+        stream_up.set(1)
+        started = time.time()
+        quit_requested = detect(cap, settings)
+        cap.release()
+        stream_up.set(0)
+        # no confidence values while nothing is being watched
+        c.clear()
+
+        if quit_requested or not is_stream:
+            break
+
+        if time.time() - started > RECONNECT_MAX_DELAY:
+            delay = RECONNECT_MIN_DELAY
+        print(f"Stream lost, reconnecting in {delay}s")
+        time.sleep(delay)
+        delay = min(delay * 2, RECONNECT_MAX_DELAY)
+
+    # Only a build of OpenCV with GUI support has windows to close; the headless
+    # build in the container image raises an error here.
+    if settings.ui:
+        cv2.destroyAllWindows()
 
 
 if __name__ == "__main__":
